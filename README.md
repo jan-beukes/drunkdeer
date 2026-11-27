@@ -1,4 +1,4 @@
-# DrunkDeer rapid trigger toggle
+# DrunkDeer profile tool
 
 This is a cli tool for switching between drunkdeer profiles.
 The profiles can be configured in `src/config.rs`.
