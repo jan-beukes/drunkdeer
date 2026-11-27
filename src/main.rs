@@ -1,23 +1,29 @@
 mod config;
+
+use config::PROFILES;
 use hidapi::{HidApi, HidDevice};
 use std::{fs, fmt, env};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::io::Write;
 
+
 const VENDOR_ID: u16 = 0x352D;
 const USAGE_PAGE: u16 = 0xFF00;
+const USAGE: &'static str = "usage: drunkdeer [status|toggle|list|<profile>]";
 
 #[derive(Debug)]
 enum Command {
-    On,
-    Off,
+    Help,
     Status,
+    List,
     Toggle,
+    Profile(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct Profile {
+    name: &'static str,
     rapid_trigger: bool,
     actuation: f32,
     rt_down: f32,
@@ -27,12 +33,15 @@ struct Profile {
 impl fmt::Display for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f,
-            "Rapid Trigger: {}\n\
+            "{}\n\
+             --------------------\n\
+             Rapid Trigger: {}\n\
              Actuation:     {}\n\
              Down sens:     {}\n\
              Up sens:       {}",
-             self.rapid_trigger, self.actuation, self.rt_down, self.rt_up)
-        
+             self.name, self.rapid_trigger,
+             self.actuation, self.rt_down, self.rt_up
+             )
     }
 }
 
@@ -41,20 +50,14 @@ impl FromStr for Command {
 
     fn from_str(input: &str) -> Result<Command, Self::Err> {
         match input.to_lowercase().as_str() {
-            "on" => Ok(Command::On),
-            "off" => Ok(Command::Off),
+            "help" | "--help" | "-h" | "-help" => Ok(Command::Help),
             "status" => Ok(Command::Status),
             "toggle" => Ok(Command::Toggle),
-            _ => Err(()),
+            "list"   => Ok(Command::List),
+            profile  => Ok(Command::Profile(profile.to_string())),
         }
 
     }
-}
-
-fn apply_profile(profile: Profile, device: &HidDevice) {
-    _ = profile;
-    _ = device;
-
 }
 
 fn get_profile_path() -> PathBuf {
@@ -68,34 +71,52 @@ fn get_profile_path() -> PathBuf {
     return path;
 }
 
-fn get_current_profile() -> (String, bool) {
+fn get_current_profile() -> Option<&'static Profile> {
     let path = get_profile_path();
-    let mut current = String::from("off");
-    let mut existed = true;
     if path.exists() {
-        match fs::read_to_string(&path) {
-            Ok(content) => current = content,
+        // read profile name from state file
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
             Err(err) => {
                 eprintln!("Error: Could not read from {:?}: {err}", path);
                 std::process::exit(1);
             }
+        };
+        let profile_name = content.trim();
+        let profile = PROFILES.iter().find(|p| p.name == profile_name);
+        // non existent profile treated similar to no state file
+        if profile.is_none() {
+            let default = PROFILES[0].name;
+            let mut f = fs::File::create(&path).expect("Cant open profile file");
+            write!(f, "{default}").unwrap();
         }
-        current = current.trim().to_string();
-        if current != "on" && current != "off" {
-            existed = false;
-            current = String::from("off");
-            eprintln!("Invalid state found in {:?}, resetting to normal", path);
-            let mut f = fs::File::create(&path).expect("Cant open file");
-            write!(f, "{current}").unwrap();
-        }
-    } else {
-        existed = false;
-        let mut f = fs::File::create(&path).expect("Cant create file");
-        write!(f, "{current}").unwrap();
-    }
 
-    return (current, existed);
+        profile
+    } else {
+        // default to first profile and write it to state file
+        let default = PROFILES[0].name;
+        let mut f = fs::File::create(&path).expect("Cant create profile file");
+        write!(f, "{default}").unwrap();
+        None
+    }
 }
+
+fn apply_profile(profile: &Profile) {
+    let api = match HidApi::new() {
+        Ok(api) => api,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        },
+    };
+    let device = open_keyboard_device(&api);
+
+    // Write profile to profile state file
+    let path = get_profile_path();
+    let mut f = fs::File::create(&path).expect("Cant open profile file");
+    write!(f, "{}", profile.name).unwrap();
+}
+
 
 fn open_keyboard_device(api: &HidApi) -> HidDevice {
     // Get first drunkdeer keyboard and we take the device which is for configuring keyboard which
@@ -117,52 +138,53 @@ fn open_keyboard_device(api: &HidApi) -> HidDevice {
     return device;
 }
 
+fn list_profiles() {
+    println!("Profiles:");
+    for p in PROFILES {
+        println!("- {}", p.name);
+    }
+}
+
 fn main() {
     let mut args = std::env::args();
     _ = args.next();
     let cmd: Command = match args.next() {
         Some(arg) => {
-            arg.parse().unwrap_or_else(|_| {
-                println!("usage: drunkdeer [on|off|toggle|status]");
+            // we treat any string not a command as profile name so no error here
+            arg.parse().unwrap()
+        },
+        // With no args we show usage and also the status
+        None => {
+            eprintln!("{}\n", USAGE);
+            Command::Status
+        }
+    };
+    
+    let current_profile = get_current_profile();
+    let profile = match cmd {
+        Command::Profile(ref name) => {
+            PROFILES.iter().find(|p| p.name == name).unwrap_or_else(|| {
+                eprintln!("Error: profile '{name}' does not exist.");
+                list_profiles();
                 std::process::exit(1);
             })
         },
-        None => Command::Toggle,
-    };
-
-    let api = match HidApi::new() {
-        Ok(api) => api,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
+        Command::Toggle => {
+            // If there is a current profile we find first one with opposite rapid trigger setting.
+            // If no opposite rt we just return current. Default to first profile if no current
+            // profile is set
+            current_profile.and_then(|current| {
+                PROFILES.iter().find(|p| p.rapid_trigger != current.rapid_trigger).or(Some(current))
+            }).unwrap_or(&PROFILES[0])
         },
+        _ => current_profile.unwrap_or(&PROFILES[0]),
     };
-
-    let device = open_keyboard_device(&api);
-    let (current, existed) = get_current_profile();
-    let profile: Profile;
-    let next_profile: Profile;
-    if current == "on" {
-        profile = config::RT_PROFILE;
-        next_profile = config::NORMAL_PROFILE;
-    } else {
-        profile = config::NORMAL_PROFILE;
-        next_profile = config::RT_PROFILE;
-    }
 
     match cmd {
-        Command::Status => println!("{profile}"),
-        Command::Off    => apply_profile(config::NORMAL_PROFILE, &device),
-        Command::On     => apply_profile(config::RT_PROFILE, &device),
-        Command::Toggle => {
-            // If the profile state did not exist we just
-            // set to the default which will be normal
-            if existed {
-                apply_profile(next_profile, &device);
-            } else {
-                apply_profile(profile, &device);
-            }
-        }
+        Command::Help    => println!("{}", USAGE),
+        Command::Status  => println!("{}", profile),
+        Command::List    => list_profiles(),
+        Command::Toggle | Command::Profile(_) =>
+            apply_profile(profile),
     }
-
 }
