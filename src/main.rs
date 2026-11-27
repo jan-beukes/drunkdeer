@@ -1,8 +1,9 @@
 mod config;
 use hidapi::{HidApi, HidDevice};
-use std::{fmt, env};
+use std::{fs, fmt, env};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::io::Write;
 
 const VENDOR_ID: u16 = 0x352D;
 const USAGE_PAGE: u16 = 0xFF00;
@@ -53,18 +54,47 @@ impl FromStr for Command {
 fn apply_profile(profile: Profile, device: &HidDevice) {
     _ = profile;
     _ = device;
+
 }
 
-fn get_current_profile() -> String {
+fn get_profile_path() -> PathBuf {
     let mut path = match env::var("XDG_DATA_HOME") {
         Ok(dir) => PathBuf::from(dir),
         _ => env::home_dir().unwrap().join(".local/share"),
     };
     path.push("drunkdeer");
     path.push("state");
-    std::fs::create_dir_all(path);
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    return path;
+}
 
-    String::from("off")
+fn get_current_profile() -> (String, bool) {
+    let path = get_profile_path();
+    let mut current = String::from("off");
+    let mut existed = true;
+    if path.exists() {
+        match fs::read_to_string(&path) {
+            Ok(content) => current = content,
+            Err(err) => {
+                eprintln!("Error: Could not read from {:?}: {err}", path);
+                std::process::exit(1);
+            }
+        }
+        current = current.trim().to_string();
+        if current != "on" && current != "off" {
+            existed = false;
+            current = String::from("off");
+            eprintln!("Invalid state found in {:?}, resetting to normal", path);
+            let mut f = fs::File::create(&path).expect("Cant open file");
+            write!(f, "{current}").unwrap();
+        }
+    } else {
+        existed = false;
+        let mut f = fs::File::create(&path).expect("Cant create file");
+        write!(f, "{current}").unwrap();
+    }
+
+    return (current, existed);
 }
 
 fn open_keyboard_device(api: &HidApi) -> HidDevice {
@@ -109,7 +139,7 @@ fn main() {
     };
 
     let device = open_keyboard_device(&api);
-    let current = get_current_profile();
+    let (current, existed) = get_current_profile();
     let profile: Profile;
     let next_profile: Profile;
     if current == "on" {
@@ -124,7 +154,15 @@ fn main() {
         Command::Status => println!("{profile}"),
         Command::Off    => apply_profile(config::NORMAL_PROFILE, &device),
         Command::On     => apply_profile(config::RT_PROFILE, &device),
-        Command::Toggle => apply_profile(next_profile, &device),
+        Command::Toggle => {
+            // If the profile state did not exist we just
+            // set to the default which will be normal
+            if existed {
+                apply_profile(next_profile, &device);
+            } else {
+                apply_profile(profile, &device);
+            }
+        }
     }
 
 }
