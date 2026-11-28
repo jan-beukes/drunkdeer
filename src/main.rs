@@ -255,7 +255,9 @@ fn main() {
         Command::Help    => println!("{}", USAGE),
         Command::Status  => println!("{}", profile),
         Command::List    => list_profiles(),
-        Command::Toggle | Command::Profile(_) =>
-            apply_profile(profile),
+        Command::Toggle | Command::Profile(_) => {
+            apply_profile(profile);
+            println!("{}", profile);
+        }
     }
 }
